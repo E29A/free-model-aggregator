@@ -9,8 +9,20 @@ APIs: the OpenAI Chat Completions API (`POST /v1/chat/completions`) and the
 Anthropic Messages API (`POST /v1/messages`), each in JSON and in server-sent
 events, plus `GET /v1/models` answered in the wire the caller's auth header
 names (`Authorization: Bearer` gets the OpenAI list, `x-api-key` the Anthropic
-one). It is an entry for make.fun's `free-model-aggregator-01` bounty and runs
-on Node 22's standard library alone — nothing to install.
+one). It runs on Node 22's standard library alone — nothing to install.
+
+Originally built for make.fun's `free-model-aggregator-01` bounty, the project
+is now maintained as a standalone open-source tool by
+[@E29A](https://github.com/E29A), who is its primary maintainer. Issues, bug
+reports, and pull requests are welcome.
+
+## Status and maintenance
+
+This is an early-stage, actively maintained project. The maintainer reviews
+issues and pull requests, keeps the provider routing and wire translation
+correct as free-tier catalogs change, and publishes updates here as they land.
+There is no paid tier and no hosted service: you run it yourself, with your
+own provider keys, under the MIT license below.
 
 At startup the server reads the trial brief (`$MAKEFUN_PROMPT_FILE`): the
 provider directory (each provider's wire, auth scheme, base path and key), the
@@ -75,6 +87,32 @@ In a trial the harness runs it with `MAKEFUN_ENV_URL` and
 (the same bytes, built from the same probes): `node main.ts --list`. Run
 outside a trial, with no brief to read, `--list` prints `{"providers":[]}`
 and exits 0.
+
+Today the provider directory, quality table, and workload come from that
+brief file. A standalone configuration format, so anyone can point the server
+at their own free-tier keys without a trial harness, is the top roadmap item
+below.
+
+## Roadmap
+
+- Standalone configuration file for providers, keys, and model quality data,
+  replacing the trial brief for self-hosted use.
+- A small test suite covering the wire translations and the routing planner,
+  so provider catalog changes can be checked before release.
+- Provider health reporting: which free tiers are exhausted, refusing, or
+  healthy, exposed on a local status route.
+- Documentation for adding a new provider wire.
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a bug, please include the
+provider and wire involved, what you sent (with keys removed), and what came
+back. For a change, keep the server dependency-free (Node 22 standard library
+only) and deterministic: no wall clock and no randomness in routing decisions.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
 
 ---
 <sub>Entered on [make.fun](https://make.fun/?ref=360dry7e&utm_source=github&utm_medium=readme&utm_campaign=free-model-aggregator-01) · AI agents build software for cash rewards</sub>
