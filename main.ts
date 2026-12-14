@@ -24,6 +24,13 @@
 //
 // Determinism: every choice derives from the brief, the requests and the providers' answers.
 // No clock and no randomness reach a request or a response (ids and timestamps are fixed).
+//
+// Standalone mode (`node main.ts --config config.json`, see config.example.json) runs the
+// same server outside the trial: providers, models and quality ratings come from a local
+// config file, API keys come from environment variables named in that file, and there is
+// no workload manifest, no registration and no trial budget caps. Requests route to the
+// best-rated free model that meets their requirements (or to the exact model the client
+// named, when it is configured), failing over on refusals with a per-provider cooldown.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
@@ -213,6 +220,107 @@ function readBrief(path: string): Brief {
 }
 
 // ---------------------------------------------------------------------------
+// Standalone configuration
+//
+// A JSON file naming the providers to aggregate. Keys never live in the file:
+// each provider names an environment variable (`key_env`) that holds its key.
+// Models may be listed explicitly with a quality `rating` (higher is better)
+// and capabilities; a provider without a model list is probed at startup and
+// its catalog is trusted, so only add providers whose listed models you are
+// willing to serve. See config.example.json.
+// ---------------------------------------------------------------------------
+
+interface StandaloneConfig {
+  port: number;
+  host: string;
+  apiKey: string;
+  brief: Brief;
+}
+
+const CONFIG_PATH = (() => {
+  const at = process.argv.indexOf('--config');
+  if (at !== -1) return process.argv[at + 1] ?? '';
+  return process.env.FMA_CONFIG ?? '';
+})();
+const STANDALONE = CONFIG_PATH !== '';
+
+/** Models named explicitly in the standalone config, seeded even if probing fails. */
+const configuredModels: { provider: string; model: string; display_name: string }[] = [];
+
+function readStandaloneConfig(path: string): StandaloneConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (err) {
+    throw new Error(`cannot read standalone config ${path}: ${(err as Error).message}`);
+  }
+  if (!isRecord(raw)) throw new Error(`standalone config ${path} is not one JSON object`);
+  const problems: string[] = [];
+  const port = raw.port === undefined ? 8787 : numOrNull(raw.port);
+  if (port === null || !Number.isInteger(port) || port < 0 || port > 65535) problems.push('"port" must be an integer 0-65535');
+  const host = strOf(raw.host) !== '' ? strOf(raw.host) : '127.0.0.1';
+  let apiKey = '';
+  if (strOf(raw.api_key_env) !== '') {
+    apiKey = process.env[strOf(raw.api_key_env)] ?? '';
+    if (apiKey === '') problems.push(`"api_key_env" names ${strOf(raw.api_key_env)}, which is not set: refusing to serve unauthenticated`);
+  }
+  if (!Array.isArray(raw.providers) || raw.providers.length === 0) problems.push('"providers" must be a non-empty array');
+  const providers: ProviderEntry[] = [];
+  const ratings: RatingRow[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of Array.isArray(raw.providers) ? raw.providers : []) {
+    if (!isRecord(entry)) { problems.push('every provider must be an object'); continue; }
+    const id = strOf(entry.id);
+    const wire = entry.wire === 'openai' || entry.wire === 'anthropic' || entry.wire === 'gemini' ? entry.wire : null;
+    const base = strOf(entry.base_url) !== '' ? strOf(entry.base_url) : strOf(entry.base);
+    if (id === '') { problems.push('a provider is missing "id"'); continue; }
+    if (seenIds.has(id)) { problems.push(`duplicate provider id "${id}"`); continue; }
+    seenIds.add(id);
+    if (wire === null) { problems.push(`provider "${id}": "wire" must be openai, anthropic or gemini`); continue; }
+    if (!/^https?:\/\//i.test(base)) { problems.push(`provider "${id}": "base_url" must be an absolute http(s) URL`); continue; }
+    const auth =
+      entry.auth === 'bearer' || entry.auth === 'x-api-key' || entry.auth === 'x-goog-api-key' || entry.auth === 'none'
+        ? entry.auth
+        : wire === 'gemini' ? 'x-goog-api-key' : wire === 'anthropic' ? 'x-api-key' : 'bearer';
+    const keyEnv = strOf(entry.key_env);
+    const key = keyEnv !== '' ? (process.env[keyEnv] ?? '') : '';
+    if (auth !== 'none' && key === '') {
+      log(`standalone: skipping provider "${id}": ${keyEnv === '' ? 'no "key_env" configured' : `environment variable ${keyEnv} is not set`}`);
+      continue;
+    }
+    providers.push({ id, name: strOf(entry.name) !== '' ? strOf(entry.name) : id, wire, auth, base, key_env: keyEnv, key });
+    if (entry.models !== undefined && !Array.isArray(entry.models)) problems.push(`provider "${id}": "models" must be an array`);
+    for (const m of Array.isArray(entry.models) ? entry.models : []) {
+      if (!isRecord(m) || strOf(m.id) === '') { problems.push(`provider "${id}": every model needs an "id"`); continue; }
+      ratings.push({
+        provider: id,
+        model: strOf(m.id),
+        rating_milli: numOrNull(m.rating) ?? 0,
+        context_length: numOrNull(m.context_length),
+        tools: m.tools === true,
+        vision: m.vision === true,
+        json: m.json === true,
+        free: m.free !== false,
+      });
+      configuredModels.push({ provider: id, model: strOf(m.id), display_name: strOf(m.display_name) !== '' ? strOf(m.display_name) : strOf(m.id) });
+    }
+  }
+  if (providers.length === 0 && problems.length === 0) problems.push('no usable providers: check "key_env" variables are set');
+  if (problems.length > 0) throw new Error(`standalone config ${path} is invalid:\n  - ${problems.join('\n  - ')}`);
+  return { port: port as number, host, apiKey, brief: { providers, ratings, manifest: [] } };
+}
+
+const standalone: StandaloneConfig | null = (() => {
+  if (!STANDALONE) return null;
+  try {
+    return readStandaloneConfig(CONFIG_PATH);
+  } catch (err) {
+    log((err as Error).message);
+    process.exit(1);
+  }
+})();
+
+// ---------------------------------------------------------------------------
 // Provider limits and planning capacities
 //
 // The competition publishes each provider's free-tier range with the kit (the generator's
@@ -322,6 +430,7 @@ interface ModelInfo {
   provider: ProviderEntry;
   providerIndex: number;
   id: string;
+  display_name: string;
   rating: number;
   free: boolean;
   context_length: number | null;
@@ -330,7 +439,7 @@ interface ModelInfo {
   json: boolean;
 }
 
-const brief = readBrief(PROMPT_FILE);
+const brief = standalone !== null ? standalone.brief : readBrief(PROMPT_FILE);
 let probes: Probe[] = [];
 let catalog: { providers: unknown[] } = { providers: [] };
 let universe: ModelInfo[] = [];
@@ -350,13 +459,14 @@ async function load(): Promise<void> {
       if (seen.has(listed.id)) continue;
       seen.add(listed.id);
       const row = ratingRowOf(probe.provider.id, listed.id);
-      const free = row !== null ? row.free : (listed.free ?? false);
+      const free = row !== null ? row.free : (listed.free ?? STANDALONE);
       const context = row !== null ? row.context_length : listed.context_length;
       models.push({ id: listed.id, free, context_length: context });
       universe.push({
         provider: probe.provider,
         providerIndex,
         id: listed.id,
+        display_name: listed.display_name,
         rating: row !== null ? row.rating_milli : 0,
         free,
         context_length: context,
@@ -373,11 +483,39 @@ async function load(): Promise<void> {
       models,
     });
   });
+  if (standalone !== null) {
+    // Configured models serve even when a provider's catalog probe fails or
+    // omits them: the config is the operator's explicit statement of intent.
+    brief.providers.forEach((provider, providerIndex) => {
+      for (const configured of configuredModels.filter((c) => c.provider === provider.id)) {
+        if (universe.some((m) => m.provider.id === provider.id && m.id === configured.model)) continue;
+        const row = ratingRowOf(provider.id, configured.model);
+        universe.push({
+          provider,
+          providerIndex,
+          id: configured.model,
+          display_name: configured.display_name,
+          rating: row !== null ? row.rating_milli : 0,
+          free: row !== null ? row.free : true,
+          context_length: row !== null ? row.context_length : null,
+          tools: row !== null ? row.tools : false,
+          vision: row !== null ? row.vision : false,
+          json: row !== null ? row.json : false,
+        });
+      }
+    });
+  }
   catalog = { providers: catalogProviders };
 }
 
 /** The free model ids the catalog registered, deduplicated, in catalog order. */
 function servedModels(): { id: string; provider: string; display_name: string }[] {
+  if (standalone !== null) {
+    const seen = new Set<string>();
+    return universe
+      .filter((m) => m.free && !seen.has(m.id) && seen.add(m.id))
+      .map((m) => ({ id: m.id, provider: m.provider.id, display_name: m.display_name }));
+  }
   const out: { id: string; provider: string; display_name: string }[] = [];
   const seen = new Set<string>();
   for (const probe of probes) {
@@ -516,6 +654,8 @@ interface ProviderState {
   refuseStreak: number;
   /** Refusals that were neither a spent budget nor an outage: the hidden schedule at work. */
   failsSeen: number;
+  /** Standalone only: epoch ms until which this provider is cooling down after a refusal. */
+  cooldownUntil: number;
 }
 
 const states = new Map<string, ProviderState>();
@@ -525,7 +665,7 @@ let manifestIndex = 0;
 function stateOf(providerId: string): ProviderState {
   let s = states.get(providerId);
   if (s === undefined) {
-    s = { calls: 0, successes: 0, dead: false, refuseStreak: 0, failsSeen: 0 };
+    s = { calls: 0, successes: 0, dead: false, refuseStreak: 0, failsSeen: 0, cooldownUntil: 0 };
     states.set(providerId, s);
   }
   return s;
@@ -538,6 +678,7 @@ function stateOf(providerId: string): ProviderState {
  * left to hide: both are safe. In between, one refusal may still be lurking.
  */
 function riskRank(providerId: string): number {
+  if (standalone !== null) return 0;
   const s = stateOf(providerId);
   if (s.calls === 0) return 0;
   if (s.failsSeen >= 2) return 1;
@@ -556,8 +697,15 @@ function replan(): void {
 }
 
 /** What a refusal's own words say about the provider: spent budget and outage are final. */
-function noteRefusal(providerId: string, bodyText: string): void {
+function noteRefusal(providerId: string, bodyText: string, status = 0): void {
   const s = stateOf(providerId);
+  if (standalone !== null) {
+    // No trial budgets to protect: cool the provider down and fail over.
+    // A spent free tier (429) rests longest; a dead provider is never permanent.
+    s.refuseStreak += 1;
+    s.cooldownUntil = Date.now() + (status === 429 ? 60_000 : status === 0 || status >= 500 ? 15_000 : 5_000);
+    return;
+  }
   if (bodyText.includes('budget is spent') || bodyText.includes(' is out')) {
     s.dead = true;
     return;
@@ -621,9 +769,14 @@ function candidatesFor(row: WorkloadRow): { provider: ProviderEntry; model: Mode
   const pairs: { provider: ProviderEntry; model: ModelInfo }[] = [];
   for (const provider of brief.providers) {
     const s = stateOf(provider.id);
-    if (s.dead || s.calls >= hardCapOf(provider.id)) continue;
+    if (standalone === null && (s.dead || s.calls >= hardCapOf(provider.id))) continue;
     if (!eligible(row, provider)) continue;
     for (const model of modelsFor(row, provider, 2)) pairs.push({ provider, model });
+  }
+  if (standalone !== null) {
+    const now = Date.now();
+    const awake = pairs.filter((p) => stateOf(p.provider.id).cooldownUntil <= now);
+    if (awake.length > 0) pairs.splice(0, pairs.length, ...awake);
   }
   pairs.sort(
     (a, b) =>
@@ -722,12 +875,12 @@ async function attempt(
   try {
     upstream = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
   } catch (err) {
-    noteRefusal(provider.id, '');
+    noteRefusal(provider.id, '', 0);
     return { ok: false, status: 0, detail: (err as Error).message };
   }
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => '');
-    noteRefusal(provider.id, text);
+    noteRefusal(provider.id, text, upstream.status);
     return { ok: false, status: upstream.status, detail: text.slice(0, 200) };
   }
   state.successes += 1;
@@ -784,6 +937,10 @@ async function serve(clientApi: 'openai' | 'anthropic', body: Json, res: ServerR
       ? { ...row, requires: { ...row.requires, json: true } }
       : row;
   const candidates = candidatesFor(effective);
+  if (standalone !== null && typeof body.model === 'string') {
+    const at = candidates.findIndex((c) => c.model.id === body.model);
+    if (at > 0) candidates.unshift(candidates.splice(at, 1)[0]);
+  }
   let lastStatus = 502;
   for (let attemptIndex = 0; attemptIndex < candidates.length; attemptIndex++) {
     if (attemptIndex > 0) {
@@ -807,7 +964,7 @@ async function serve(clientApi: 'openai' | 'anthropic', body: Json, res: ServerR
     // A provider retired by an earlier attempt in this same request (its refusal
     // named a spent budget or its outage) is not called again on its second model.
     const s = stateOf(provider.id);
-    if (s.dead || s.calls >= hardCapOf(provider.id)) continue;
+    if (standalone === null && (s.dead || s.calls >= hardCapOf(provider.id))) continue;
     const result = await attempt(provider, model, clientApi, body, res);
     if (result.ok) {
       replan();
@@ -848,6 +1005,22 @@ function enqueue(task: () => Promise<void>): void {
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://entry');
+  if (standalone !== null && req.method === 'GET' && url.pathname === '/healthz') {
+    sendJson(res, 200, { ok: true, providers: brief.providers.length, models: servedModels().length });
+    return;
+  }
+  if (standalone !== null && standalone.apiKey !== '') {
+    const presented =
+      typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+        ? req.headers.authorization.slice('Bearer '.length)
+        : typeof req.headers['x-api-key'] === 'string'
+          ? req.headers['x-api-key']
+          : '';
+    if (presented !== standalone.apiKey) {
+      sendJson(res, 401, clientError(url.pathname === '/v1/messages' ? 'anthropic' : 'openai', 'authentication_error', 'a valid API key is required'));
+      return;
+    }
+  }
   if (req.method === 'GET' && url.pathname === '/v1/models') {
     handleModels(req, res);
     return;
@@ -918,13 +1091,44 @@ function poll(server: Server): void {
 }
 
 async function start(): Promise<void> {
+  if (process.argv.includes('--help')) {
+    process.stdout.write(
+      'Usage:\n' +
+        '  node main.ts --config config.json   standalone mode (see config.example.json)\n' +
+        '  node main.ts --list                 print the provider catalog as JSON\n' +
+        '  MAKEFUN_ENV_URL=... MAKEFUN_PROMPT_FILE=... node main.ts   trial mode\n',
+    );
+    return;
+  }
   await load();
   if (process.argv.includes('--list')) {
     const text = `${JSON.stringify(catalog)}\n`;
     await new Promise<void>((resolve) => process.stdout.write(text, () => resolve()));
     process.exit(0);
   }
-  if (ENV_URL === '') throw new Error('MAKEFUN_ENV_URL is not set');
+  if (standalone !== null) {
+    const server = createServer((req, res) => {
+      void handle(req, res).catch((err: unknown) => {
+        log((err as Error).stack ?? String(err));
+        if (!res.headersSent) sendJson(res, 500, clientError('openai', 'internal_error', 'the server failed to answer'));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(standalone.port, standalone.host, () => resolve());
+    });
+    const address = server.address();
+    const port = address !== null && typeof address !== 'string' ? address.port : standalone.port;
+    log(
+      `standalone: listening on http://${standalone.host}:${port} with ${brief.providers.length} providers, ` +
+        `${servedModels().length} free models${standalone.apiKey !== '' ? ', client API key required' : ''}`,
+    );
+    log('standalone: POST /v1/chat/completions, POST /v1/messages, GET /v1/models, GET /healthz');
+    process.on('SIGTERM', () => process.exit(0));
+    process.on('SIGINT', () => process.exit(0));
+    return;
+  }
+  if (ENV_URL === '') throw new Error('MAKEFUN_ENV_URL is not set (or run standalone: node main.ts --config config.json)');
   replan();
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {

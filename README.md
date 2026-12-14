@@ -76,11 +76,48 @@ is done.
   between the two client wires and the three provider wires, JSON and SSE.
 - `LICENSE` — MIT.
 
-## Run it
+## Run it standalone
+
+Copy the example config, replace the placeholder model ids with free models
+from your own provider accounts, and export your keys. Keys never go in the
+config file: each provider names the environment variable that holds its key,
+and a provider whose key variable is unset is skipped with a warning.
 
 ```sh
-node main.ts
+cp config.example.json config.json   # edit model ids to taste
+export FMA_API_KEY=choose-a-local-secret
+export GROQ_API_KEY=...
+export GEMINI_API_KEY=...
+export OPENROUTER_API_KEY=...
+node main.ts --config config.json    # or: npm start
 ```
+
+That serves, on `127.0.0.1:8787` by default:
+
+- `POST /v1/chat/completions` — OpenAI wire
+- `POST /v1/messages` — Anthropic wire
+- `GET /v1/models` — the free models being served, in the caller's wire
+- `GET /healthz` — provider and model counts
+
+Point any OpenAI- or Anthropic-compatible client at it with `FMA_API_KEY` as
+the client key (drop `api_key_env` from the config to serve without client
+auth, on localhost only). Requests route to the best-rated free model that
+meets their requirements — tools, vision, JSON mode, context — or to the exact
+model id the client named when it is configured. A refusal fails over to the
+next provider and cools the refusing one down (60s after a 429), so a spent
+free tier rests instead of erroring every request.
+
+Config reference: `port` and `host` set the listen address. Each provider has
+an `id`, a `wire` (`openai`, `anthropic`, or `gemini`), a `base_url`, a
+`key_env`, and optional `models`, each with an `id`, a quality `rating`
+(higher routes first), `context_length`, and `tools` / `vision` / `json`
+capability flags. Configured models serve even if the provider's catalog
+probe fails. A provider with no `models` list is probed at startup and its
+catalog trusted, so only do that for providers whose listed models you are
+willing to serve. `npm test` runs the standalone test suite against mock
+providers.
+
+## Run it in the trial harness
 
 In a trial the harness runs it with `MAKEFUN_ENV_URL` and
 `MAKEFUN_PROMPT_FILE` set. To print the catalog document the server registers
@@ -88,17 +125,15 @@ In a trial the harness runs it with `MAKEFUN_ENV_URL` and
 outside a trial, with no brief to read, `--list` prints `{"providers":[]}`
 and exits 0.
 
-Today the provider directory, quality table, and workload come from that
-brief file. A standalone configuration format, so anyone can point the server
-at their own free-tier keys without a trial harness, is the top roadmap item
-below.
+In trial mode the provider directory, quality table, and workload come from
+that brief file. Outside a trial, use the standalone config above instead.
 
 ## Roadmap
 
-- Standalone configuration file for providers, keys, and model quality data,
-  replacing the trial brief for self-hosted use.
-- A small test suite covering the wire translations and the routing planner,
-  so provider catalog changes can be checked before release.
+- ~~Standalone configuration file for providers, keys, and model quality
+  data~~ — done: see "Run it standalone" above.
+- Grow the test suite from standalone mode into the wire translations and the
+  routing planner, so provider catalog changes can be checked before release.
 - Provider health reporting: which free tiers are exhausted, refusing, or
   healthy, exposed on a local status route.
 - Documentation for adding a new provider wire.

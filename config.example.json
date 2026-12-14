@@ -1,0 +1,56 @@
+{
+  "api_key_env": "FMA_API_KEY",
+  "host": "127.0.0.1",
+  "port": 8787,
+  "providers": [
+    {
+      "base_url": "https://api.groq.com/openai",
+      "id": "groq",
+      "key_env": "GROQ_API_KEY",
+      "models": [
+        {
+          "context_length": 131072,
+          "id": "replace-with-a-free-groq-model-id",
+          "json": true,
+          "rating": 900,
+          "tools": true
+        }
+      ],
+      "name": "Groq",
+      "wire": "openai"
+    },
+    {
+      "base_url": "https://generativelanguage.googleapis.com",
+      "id": "gemini",
+      "key_env": "GEMINI_API_KEY",
+      "models": [
+        {
+          "context_length": 1048576,
+          "id": "replace-with-a-free-gemini-model-id",
+          "json": true,
+          "rating": 850,
+          "tools": true,
+          "vision": true
+        }
+      ],
+      "name": "Google Gemini",
+      "wire": "gemini"
+    },
+    {
+      "base_url": "https://openrouter.ai/api",
+      "id": "openrouter",
+      "key_env": "OPENROUTER_API_KEY",
+      "models": [
+        {
+          "context_length": 131072,
+          "id": "replace-with-a-free-openrouter-model-id",
+          "json": true,
+          "rating": 800,
+          "tools": true
+        }
+      ],
+      "name": "OpenRouter",
+      "wire": "openai"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "description": "One Node server fronting free-tier AI providers behind the OpenAI Chat Completions and Anthropic Messages APIs, with rating-based routing and failover.",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "name": "free-model-aggregator",
+  "private": true,
+  "scripts": {
+    "start": "node main.ts --config config.json",
+    "test": "node --test"
+  },
+  "version": "0.2.0",
+  "type": "module"
+}
