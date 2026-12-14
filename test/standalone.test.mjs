@@ -190,3 +190,36 @@ test('anthropic-wire client is served by the openai-wire provider', async () => 
   assert.equal(body.type, 'message');
   assert.equal(body.content[0].text, 'served by model-b');
 });
+
+test('status reports rate-limited, healthy and idle providers, behind auth', async () => {
+  const unauthed = await fetch(`${base}/status`);
+  assert.equal(unauthed.status, 401);
+
+  const res = await fetch(`${base}/status`, { headers: authed });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  const byId = Object.fromEntries(body.providers.map((p) => [p.id, p]));
+
+  // A refused with 429 during the failover test: rate-limited and cooling down.
+  assert.equal(byId.a.state, 'rate_limited');
+  assert.equal(byId.a.calls, 1);
+  assert.equal(byId.a.successes, 0);
+  assert.equal(byId.a.failures, 1);
+  assert.equal(byId.a.last_status, 429);
+  assert.ok(byId.a.cooldown_remaining_ms > 0);
+  assert.ok(byId.a.last_failure_at !== null);
+  assert.ok(!JSON.stringify(body).includes('key-a'), 'provider keys never appear in status');
+
+  // B served both chat tests.
+  assert.equal(byId.b.state, 'healthy');
+  assert.ok(byId.b.successes >= 2);
+  assert.equal(byId.b.last_status, 200);
+  assert.ok(byId.b.last_success_at !== null);
+  assert.deepEqual(byId.b.models, ['model-b']);
+
+  // C was seeded but never called; D was skipped at startup and is absent.
+  assert.equal(byId.c.state, 'idle');
+  assert.equal(byId.c.calls, 0);
+  assert.equal(byId.d, undefined);
+});

@@ -97,7 +97,11 @@ That serves, on `127.0.0.1:8787` by default:
 - `POST /v1/chat/completions` — OpenAI wire
 - `POST /v1/messages` — Anthropic wire
 - `GET /v1/models` — the free models being served, in the caller's wire
-- `GET /healthz` — provider and model counts
+- `GET /healthz` — provider and model counts (unauthenticated liveness)
+- `GET /status` — per-provider health: `healthy`, `rate_limited`,
+  `cooling_down`, `degraded`, or `idle`, with call/success/failure counts,
+  cooldown remaining, last upstream status and error, and served models
+  (behind the client API key when one is configured)
 
 Point any OpenAI- or Anthropic-compatible client at it with `FMA_API_KEY` as
 the client key (drop `api_key_env` from the config to serve without client
@@ -134,8 +138,7 @@ that brief file. Outside a trial, use the standalone config above instead.
   data~~ — done: see "Run it standalone" above.
 - Grow the test suite from standalone mode into the wire translations and the
   routing planner, so provider catalog changes can be checked before release.
-- Provider health reporting: which free tiers are exhausted, refusing, or
-  healthy, exposed on a local status route.
+- ~~Provider health reporting~~ — done: `GET /status` above.
 - Documentation for adding a new provider wire.
 
 ## Contributing

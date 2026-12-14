@@ -656,6 +656,11 @@ interface ProviderState {
   failsSeen: number;
   /** Standalone only: epoch ms until which this provider is cooling down after a refusal. */
   cooldownUntil: number;
+  /** Standalone health reporting: the last upstream outcome, for GET /status. */
+  lastStatus: number | null;
+  lastError: string;
+  lastSuccessAt: number | null;
+  lastFailureAt: number | null;
 }
 
 const states = new Map<string, ProviderState>();
@@ -665,7 +670,7 @@ let manifestIndex = 0;
 function stateOf(providerId: string): ProviderState {
   let s = states.get(providerId);
   if (s === undefined) {
-    s = { calls: 0, successes: 0, dead: false, refuseStreak: 0, failsSeen: 0, cooldownUntil: 0 };
+    s = { calls: 0, successes: 0, dead: false, refuseStreak: 0, failsSeen: 0, cooldownUntil: 0, lastStatus: null, lastError: '', lastSuccessAt: null, lastFailureAt: null };
     states.set(providerId, s);
   }
   return s;
@@ -697,13 +702,18 @@ function replan(): void {
 }
 
 /** What a refusal's own words say about the provider: spent budget and outage are final. */
-function noteRefusal(providerId: string, bodyText: string, status = 0): void {
+function noteRefusal(providerId: string, bodyText: string, status = 0, providerKey = ''): void {
   const s = stateOf(providerId);
   if (standalone !== null) {
     // No trial budgets to protect: cool the provider down and fail over.
     // A spent free tier (429) rests longest; a dead provider is never permanent.
     s.refuseStreak += 1;
     s.cooldownUntil = Date.now() + (status === 429 ? 60_000 : status === 0 || status >= 500 ? 15_000 : 5_000);
+    s.lastStatus = status;
+    s.lastFailureAt = Date.now();
+    // Upstream error text is operator-facing diagnostics: keep it short and
+    // never let a provider key ride along if an upstream echoes it back.
+    s.lastError = (providerKey !== '' ? bodyText.split(providerKey).join('[redacted]') : bodyText).slice(0, 200);
     return;
   }
   if (bodyText.includes('budget is spent') || bodyText.includes(' is out')) {
@@ -875,16 +885,19 @@ async function attempt(
   try {
     upstream = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
   } catch (err) {
-    noteRefusal(provider.id, '', 0);
+    noteRefusal(provider.id, (err as Error).message, 0, provider.key);
     return { ok: false, status: 0, detail: (err as Error).message };
   }
   if (!upstream.ok) {
     const text = await upstream.text().catch(() => '');
-    noteRefusal(provider.id, text, upstream.status);
+    noteRefusal(provider.id, text, upstream.status, provider.key);
     return { ok: false, status: upstream.status, detail: text.slice(0, 200) };
   }
   state.successes += 1;
   state.refuseStreak = 0;
+  state.lastStatus = 200;
+  state.lastError = '';
+  state.lastSuccessAt = Date.now();
   const clientStream = body.stream === true;
   if (clientStream && upstream.body !== null) {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -981,6 +994,50 @@ async function serve(clientApi: 'openai' | 'anthropic', body: Json, res: ServerR
   );
 }
 
+/**
+ * Standalone provider health: which free tiers are healthy, rate-limited,
+ * cooling down after a refusal, degraded, or not yet called. Behind the
+ * client API key when one is configured; /healthz stays the unauthenticated
+ * liveness probe with counts only.
+ */
+function handleStatus(res: ServerResponse): void {
+  const now = Date.now();
+  const providers = brief.providers.map((provider) => {
+    const s = stateOf(provider.id);
+    const cooldownRemainingMs = Math.max(0, s.cooldownUntil - now);
+    const state =
+      cooldownRemainingMs > 0
+        ? s.lastStatus === 429
+          ? 'rate_limited'
+          : 'cooling_down'
+        : s.calls === 0
+          ? 'idle'
+          : s.refuseStreak > 0
+            ? 'degraded'
+            : 'healthy';
+    return {
+      id: provider.id,
+      name: provider.name,
+      wire: provider.wire,
+      state,
+      calls: s.calls,
+      successes: s.successes,
+      failures: s.calls - s.successes,
+      refuse_streak: s.refuseStreak,
+      cooldown_remaining_ms: cooldownRemainingMs,
+      last_status: s.lastStatus,
+      last_error: s.lastError,
+      last_success_at: s.lastSuccessAt === null ? null : new Date(s.lastSuccessAt).toISOString(),
+      last_failure_at: s.lastFailureAt === null ? null : new Date(s.lastFailureAt).toISOString(),
+      models: universe.filter((m) => m.provider.id === provider.id && m.free).map((m) => m.id),
+    };
+  });
+  sendJson(res, 200, {
+    ok: providers.some((p) => p.state === 'healthy' || p.state === 'idle' || p.state === 'degraded'),
+    providers,
+  });
+}
+
 function handleModels(req: IncomingMessage, res: ServerResponse): void {
   const models = servedModels();
   if (typeof req.headers['x-api-key'] === 'string') {
@@ -1020,6 +1077,10 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       sendJson(res, 401, clientError(url.pathname === '/v1/messages' ? 'anthropic' : 'openai', 'authentication_error', 'a valid API key is required'));
       return;
     }
+  }
+  if (standalone !== null && req.method === 'GET' && url.pathname === '/status') {
+    handleStatus(res);
+    return;
   }
   if (req.method === 'GET' && url.pathname === '/v1/models') {
     handleModels(req, res);
@@ -1123,7 +1184,7 @@ async function start(): Promise<void> {
       `standalone: listening on http://${standalone.host}:${port} with ${brief.providers.length} providers, ` +
         `${servedModels().length} free models${standalone.apiKey !== '' ? ', client API key required' : ''}`,
     );
-    log('standalone: POST /v1/chat/completions, POST /v1/messages, GET /v1/models, GET /healthz');
+    log('standalone: POST /v1/chat/completions, POST /v1/messages, GET /v1/models, GET /status, GET /healthz');
     process.on('SIGTERM', () => process.exit(0));
     process.on('SIGINT', () => process.exit(0));
     return;
