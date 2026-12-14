@@ -139,7 +139,8 @@ that brief file. Outside a trial, use the standalone config above instead.
 - Grow the test suite from standalone mode into the wire translations and the
   routing planner, so provider catalog changes can be checked before release.
 - ~~Provider health reporting~~ — done: `GET /status` above.
-- Documentation for adding a new provider wire.
+- ~~Documentation for adding a new provider wire~~ — done:
+  [`docs/adding-a-provider-wire.md`](docs/adding-a-provider-wire.md).
 
 ## Contributing
 
@@ -147,6 +148,9 @@ Bug reports and pull requests are welcome. For a bug, please include the
 provider and wire involved, what you sent (with keys removed), and what came
 back. For a change, keep the server dependency-free (Node 22 standard library
 only) and deterministic: no wall clock and no randomness in routing decisions.
+Adding support for a provider whose API is not OpenAI-compatible? Start with
+[`docs/adding-a-provider-wire.md`](docs/adding-a-provider-wire.md) — most
+providers need no code at all, just a config entry.
 
 ## License
 
