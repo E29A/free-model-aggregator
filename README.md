@@ -118,8 +118,8 @@ an `id`, a `wire` (`openai`, `anthropic`, or `gemini`), a `base_url`, a
 capability flags. Configured models serve even if the provider's catalog
 probe fails. A provider with no `models` list is probed at startup and its
 catalog trusted, so only do that for providers whose listed models you are
-willing to serve. `npm test` runs the standalone test suite against mock
-providers.
+willing to serve. `npm test` runs the test suite (standalone mode, wire translation, and
+routing) against mock providers.
 
 ## Run it in the trial harness
 
@@ -136,8 +136,10 @@ that brief file. Outside a trial, use the standalone config above instead.
 
 - ~~Standalone configuration file for providers, keys, and model quality
   data~~ — done: see "Run it standalone" above.
-- Grow the test suite from standalone mode into the wire translations and the
-  routing planner, so provider catalog changes can be checked before release.
+- ~~Grow the test suite into the wire translations and the routing
+  planner~~ — done: `test/wires.test.mjs` covers every wire through the
+  canonical form (requests, answers, streaming, malformed upstream), and
+  `test/routing.test.mjs` covers rating order and the capability gates.
 - ~~Provider health reporting~~ — done: `GET /status` above.
 - ~~Documentation for adding a new provider wire~~ — done:
   [`docs/adding-a-provider-wire.md`](docs/adding-a-provider-wire.md).
